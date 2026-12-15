@@ -19,8 +19,11 @@ from mcp.server.fastmcp.prompts import base
 # Load environment variables from .env file
 load_dotenv()
 
-# Create the MCP server
-mcp = FastMCP("Toggl Track")
+# Create the MCP server.
+# host="0.0.0.0" turns off FastMCP's localhost-only Host-header check, which would
+# otherwise reject requests arriving on a custom domain. In HTTP mode, access is
+# guarded by MCP_ACCESS_KEY instead (see run_http below).
+mcp = FastMCP("Toggl Track", host="0.0.0.0", stateless_http=True, json_response=True)
 
 # Toggl Track API configuration
 TOGGL_API_BASE = "https://api.track.toggl.com/api/v9"
@@ -1317,7 +1320,66 @@ def list_all_tasks() -> str:
     return "Please show me all tasks across all my projects, organized by project. Include task status and estimated time for each task."
 
 
+class AccessKeyMiddleware:
+    """Reject every request that doesn't carry the shared access key.
+
+    The key can be sent as `Authorization: Bearer <key>` (Claude Code, most clients)
+    or as a `?key=<key>` query parameter (clients that can't set headers, such as
+    claude.ai custom connectors). `/health` is left open for uptime checks.
+    """
+
+    def __init__(self, app, access_key: str):
+        self.app = app
+        self.access_key = access_key.encode()
+
+    def _presented_key(self, scope) -> bytes:
+        for name, value in scope.get("headers", []):
+            if name == b"authorization" and value[:7].lower() == b"bearer ":
+                return value[7:].strip()
+        from urllib.parse import parse_qs
+        query = parse_qs(scope.get("query_string", b"").decode())
+        return query.get("key", [""])[0].encode()
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        if scope["path"] == "/health":
+            return await self._respond(send, 200, b"ok")
+        import hmac
+        if not hmac.compare_digest(self._presented_key(scope), self.access_key):
+            return await self._respond(send, 401, b"unauthorized")
+        return await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _respond(send, status: int, body: bytes):
+        await send({
+            "type": "http.response.start",
+            "status": status,
+            "headers": [(b"content-type", b"text/plain"), (b"content-length", str(len(body)).encode())],
+        })
+        await send({"type": "http.response.body", "body": body})
+
+
+def run_http():
+    """Serve MCP over streamable HTTP at /mcp, protected by MCP_ACCESS_KEY."""
+    import uvicorn
+
+    access_key = os.getenv("MCP_ACCESS_KEY", "")
+    if len(access_key) < 32:
+        raise SystemExit("MCP_ACCESS_KEY must be set (32+ characters) to run in HTTP mode.")
+    get_api_token()  # fail fast if the Toggl token is missing
+
+    app = AccessKeyMiddleware(mcp.streamable_http_app(), access_key)
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8080")),
+                proxy_headers=True, access_log=False)  # access log would record ?key=
+
+
 if __name__ == "__main__":
-    # This allows the server to be run directly for testing
-    print("Running server...")
-    mcp.run()
+    # stdio (default) for local Claude Desktop/Code use; HTTP when MCP_TRANSPORT=http
+    # or when running on Cloud Run (which sets PORT).
+    if os.getenv("MCP_TRANSPORT", "http" if os.getenv("PORT") else "stdio") == "http":
+        run_http()
+    else:
+        import sys
+        print("Running server...", file=sys.stderr)  # stdout is the stdio protocol channel
+        mcp.run()

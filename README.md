@@ -81,6 +81,32 @@ Once restarted, you should be able to ask Claude questions like:
 
 ---
 
+## Hosted Deployment (Cloud Run)
+
+The server can also run as a remote MCP server over streamable HTTP. It switches to HTTP
+mode when `PORT` is set (Cloud Run sets it) or `MCP_TRANSPORT=http`. Every request must
+carry `MCP_ACCESS_KEY`, either as `Authorization: Bearer <key>` or as `?key=<key>`;
+anything else gets a 401. The Toggl token stays server-side in Secret Manager.
+
+```bash
+gcloud auth login
+TOGGL_API_TOKEN=your_toggl_token ./deploy.sh
+```
+
+The script prints the service URL. To use a custom domain, set `DOMAIN=...` and add a DNS-only CNAME to `ghs.googlehosted.com`.
+
+Connect from Claude Code:
+
+```bash
+claude mcp add --transport http toggl https://nima-toggl-mcp-434217171731.us-central1.run.app/mcp \
+  --header "Authorization: Bearer $(gcloud secrets versions access latest --secret toggl-mcp-access-key)"
+```
+
+For claude.ai / Claude Desktop custom connectors (which can't send custom headers), use
+`https://nima-toggl-mcp-434217171731.us-central1.run.app/mcp?key=<access key>` as the connector URL.
+
+---
+
 ## Development Setup
 
 For development and testing:
