@@ -140,6 +140,26 @@ mcp dev server.py
 
 This opens the MCP Inspector for interactive testing.
 
+## Workspace-wide Tools (everyone's time)
+
+The tools further down read only the token owner's own entries (`/me`). These read the
+whole workspace through Toggl's Reports API, so the token must belong to a **workspace
+admin**. They return JSON for scheduled jobs. The workspace defaults to
+`TOGGL_WORKSPACE_ID`, or else the token owner's default workspace.
+
+| Tool | Returns |
+| --- | --- |
+| `get_team_time` | Every member's tracked time. `group_by`: `user_client_project_day` (default), `user_client_project`, `user_client`, `user`, `client` or `entry`. Optional `user_ids` / `client_ids` / `project_ids` filters; `compact` moves names into lookup tables. |
+| `get_team_hours_summary` | Hours per person per client. Defaults to last full Mon–Sun week. |
+| `list_clients` | Every client (active and archived) with ids. |
+| `list_workspace_members` | Every member with id, name, email, active, admin, role. |
+| `list_projects` | Every project with project and client ids and names. |
+
+Rows carry `user_id`, `user_name`, `email`, `client_id`, `client_name`, `project_id`,
+`project_name` and `seconds`. Dates are `YYYY-MM-DD`, inclusive, up to 366 days.
+PTO and Sick Day are their own projects. Size guide for 90 days at Pearmill:
+`user_client_project` is ~55 KB, by day is ~700 KB (~310 KB with `compact`).
+
 ## Available Tools
 
 ### `get_projects`
