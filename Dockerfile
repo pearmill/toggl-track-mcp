@@ -7,7 +7,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy the server script
-COPY server.py .
+COPY server.py team_reports.py ./
 
 # Run the server
 CMD ["python", "server.py"]

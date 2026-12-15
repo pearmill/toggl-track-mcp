@@ -15,12 +15,17 @@ import asyncio
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.prompts import base
+import json
+from team_reports import TogglError, TogglWorkspace, parse_ids, team_time, validate_range
 
 # Load environment variables from .env file
 load_dotenv()
 
-# Create the MCP server
-mcp = FastMCP("Toggl Track")
+# Create the MCP server.
+# host="0.0.0.0" turns off FastMCP's localhost-only Host-header check, which would
+# otherwise reject requests arriving on a custom domain. In HTTP mode, access is
+# guarded by MCP_ACCESS_KEY instead (see run_http below).
+mcp = FastMCP("Toggl Track", host="0.0.0.0", stateless_http=True, json_response=True)
 
 # Toggl Track API configuration
 TOGGL_API_BASE = "https://api.track.toggl.com/api/v9"
@@ -242,38 +247,22 @@ def get_api_token() -> str:
 @mcp.tool()
 async def get_projects() -> str:
     """
-    Get all projects from Toggl Track.
-    
-    Returns a formatted list of projects with their details.
+    Get all projects in your Toggl Track workspace (active and archived), with
+    their ids and clients. For machine-readable output use list_projects.
     """
     try:
-        api_token = get_api_token()
-        
-        async with TogglClient(api_token) as client:
-            projects = await client.get_projects()
-            
-            if not projects:
-                return "No projects found in your Toggl Track account."
-            
-            # Format the projects for display
-            result = "Your Toggl Track Projects:\n\n"
-            for project in projects:
-                name = project.get("name", "Unnamed Project")
-                workspace_id = project.get("workspace_id", "Unknown")
-                color = project.get("color", "No color")
-                is_private = project.get("is_private", False)
-                client_name = project.get("client", {}).get("name", "No client") if project.get("client") else "No client"
-                
-                result += f"• **{name}**\n"
-                result += f"  - Workspace ID: {workspace_id}\n"
-                result += f"  - Client: {client_name}\n"
-                result += f"  - Color: {color}\n"
-                result += f"  - Private: {'Yes' if is_private else 'No'}\n\n"
-            
-            return result
-            
-    except ValueError as e:
-        return f"Configuration error: {str(e)}"
+        async with TogglWorkspace(get_api_token()) as ws:
+            projects = await ws.projects()
+        if not projects:
+            return "No projects found in your Toggl Track workspace."
+        result = f"Toggl Track Projects (workspace {ws.workspace_id}, {len(projects)} total):\n\n"
+        for p in sorted(projects, key=lambda p: ((p["client_name"] or "~").lower(), (p["name"] or "").lower())):
+            client = f"{p['client_name']} (ID: {p['client_id']})" if p["client_id"] else "No client"
+            status = "" if p["active"] else " [archived]"
+            result += f"• **{p['name']}** (ID: {p['project_id']}){status} - Client: {client}\n"
+        return result
+    except (TogglError, ValueError) as e:
+        return f"Error fetching projects: {e}"
     except Exception as e:
         return f"Error fetching projects: {str(e)}"
 
@@ -1163,6 +1152,110 @@ async def get_all_tasks() -> str:
         return f"Error fetching all tasks: {str(e)}"
 
 
+# ---------------------------------------------------------------------------
+# Workspace-wide tools (everyone's time, not just the token owner's).
+# They return JSON so scheduled jobs can parse the output.
+# ---------------------------------------------------------------------------
+
+def _json(payload: Any) -> str:
+    return json.dumps(payload, separators=(",", ":"), default=str)
+
+
+async def _with_workspace(workspace_id: int, fn):
+    try:
+        async with TogglWorkspace(get_api_token(), workspace_id or None) as ws:
+            return _json(await fn(ws))
+    except (TogglError, ValueError) as e:
+        return _json({"error": str(e)})
+    except Exception as e:  # network errors etc.
+        return _json({"error": f"{type(e).__name__}: {e}"})
+
+
+@mcp.tool()
+async def get_team_time(
+    start_date: str = "",
+    end_date: str = "",
+    group_by: str = "user_client_project_day",
+    user_ids: str = "",
+    client_ids: str = "",
+    project_ids: str = "",
+    compact: bool = False,
+    workspace_id: int = 0,
+) -> str:
+    """
+    Tracked time for EVERY member of the workspace (Toggl Reports API), not just yours.
+
+    Args:
+        start_date: YYYY-MM-DD, inclusive. Both dates empty = last full Mon-Sun week.
+        end_date: YYYY-MM-DD, inclusive. Empty = today. Max range 366 days.
+        group_by: How rows are summed. One of:
+            user_client_project_day (default): one row per user x client x project x day
+            user_client_project, user_client, user, client: totals over the whole range
+            entry: one row per time entry (with start/stop and description)
+        user_ids / client_ids / project_ids: optional comma-separated id filters.
+        compact: true = rows carry only ids, dates and seconds; names come once in
+            `users`, `clients` and `projects` lookup tables keyed by id. Use it for long
+            ranges: 90 days by day is ~700 KB full, about a third of that compact.
+            For 90-day totals, prefer group_by=user_client_project.
+        workspace_id: defaults to TOGGL_WORKSPACE_ID or the token owner's default workspace.
+
+    Returns JSON: {columns: [...], rows: [[...]], total_seconds, entry_count, ...}.
+    Every row carries ids and names: user_id, user_name, email, client_id, client_name,
+    project_id, project_name, and seconds. Client-less projects have null client ids.
+    PTO and Out Sick appear as their own projects.
+    """
+    async def run(ws):
+        s, e = validate_range(start_date, end_date)
+        return await team_time(ws, s, e, group_by, parse_ids(user_ids),
+                               parse_ids(client_ids), parse_ids(project_ids), compact)
+    return await _with_workspace(workspace_id, run)
+
+
+@mcp.tool()
+async def get_team_hours_summary(start_date: str = "", end_date: str = "", workspace_id: int = 0) -> str:
+    """
+    Hours per person per client for the whole workspace. Defaults to last full Mon-Sun week.
+
+    Returns JSON with columns user_id, user_name, email, client_id, client_name, seconds,
+    plus an `hours` column for convenience. Same date rules as get_team_time.
+    """
+    async def run(ws):
+        s, e = validate_range(start_date, end_date)
+        result = await team_time(ws, s, e, "user_client")
+        result["columns"].append("hours")
+        for row in result["rows"]:
+            row.append(round(row[-1] / 3600, 2))
+        return result
+    return await _with_workspace(workspace_id, run)
+
+
+@mcp.tool()
+async def list_clients(workspace_id: int = 0) -> str:
+    """List every client in the workspace (active and archived) as JSON: client_id, name, archived."""
+    async def run(ws):
+        rows = await ws.clients()
+        return {"workspace_id": ws.workspace_id, "count": len(rows), "clients": rows}
+    return await _with_workspace(workspace_id, run)
+
+
+@mcp.tool()
+async def list_workspace_members(workspace_id: int = 0) -> str:
+    """List every workspace member as JSON: user_id, name, email, active, admin, role."""
+    async def run(ws):
+        rows = await ws.members()
+        return {"workspace_id": ws.workspace_id, "count": len(rows), "members": rows}
+    return await _with_workspace(workspace_id, run)
+
+
+@mcp.tool()
+async def list_projects(workspace_id: int = 0) -> str:
+    """List every project (active and archived) as JSON: project_id, name, client_id, client_name, active, billable."""
+    async def run(ws):
+        rows = await ws.projects()
+        return {"workspace_id": ws.workspace_id, "count": len(rows), "projects": rows}
+    return await _with_workspace(workspace_id, run)
+
+
 @mcp.prompt()
 def start_time_tracking(project_name: str, description: str = "") -> str:
     """Generate a prompt to start time tracking for a project"""
@@ -1317,7 +1410,66 @@ def list_all_tasks() -> str:
     return "Please show me all tasks across all my projects, organized by project. Include task status and estimated time for each task."
 
 
+class AccessKeyMiddleware:
+    """Reject every request that doesn't carry the shared access key.
+
+    The key can be sent as `Authorization: Bearer <key>` (Claude Code, most clients)
+    or as a `?key=<key>` query parameter (clients that can't set headers, such as
+    claude.ai custom connectors). `/health` is left open for uptime checks.
+    """
+
+    def __init__(self, app, access_key: str):
+        self.app = app
+        self.access_key = access_key.encode()
+
+    def _presented_key(self, scope) -> bytes:
+        for name, value in scope.get("headers", []):
+            if name == b"authorization" and value[:7].lower() == b"bearer ":
+                return value[7:].strip()
+        from urllib.parse import parse_qs
+        query = parse_qs(scope.get("query_string", b"").decode())
+        return query.get("key", [""])[0].encode()
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        if scope["path"] == "/health":
+            return await self._respond(send, 200, b"ok")
+        import hmac
+        if not hmac.compare_digest(self._presented_key(scope), self.access_key):
+            return await self._respond(send, 401, b"unauthorized")
+        return await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _respond(send, status: int, body: bytes):
+        await send({
+            "type": "http.response.start",
+            "status": status,
+            "headers": [(b"content-type", b"text/plain"), (b"content-length", str(len(body)).encode())],
+        })
+        await send({"type": "http.response.body", "body": body})
+
+
+def run_http():
+    """Serve MCP over streamable HTTP at /mcp, protected by MCP_ACCESS_KEY."""
+    import uvicorn
+
+    access_key = os.getenv("MCP_ACCESS_KEY", "")
+    if len(access_key) < 32:
+        raise SystemExit("MCP_ACCESS_KEY must be set (32+ characters) to run in HTTP mode.")
+    get_api_token()  # fail fast if the Toggl token is missing
+
+    app = AccessKeyMiddleware(mcp.streamable_http_app(), access_key)
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8080")),
+                proxy_headers=True, access_log=False)  # access log would record ?key=
+
+
 if __name__ == "__main__":
-    # This allows the server to be run directly for testing
-    print("Running server...")
-    mcp.run()
+    # stdio (default) for local Claude Desktop/Code use; HTTP when MCP_TRANSPORT=http
+    # or when running on Cloud Run (which sets PORT).
+    if os.getenv("MCP_TRANSPORT", "http" if os.getenv("PORT") else "stdio") == "http":
+        run_http()
+    else:
+        import sys
+        print("Running server...", file=sys.stderr)  # stdout is the stdio protocol channel
+        mcp.run()
